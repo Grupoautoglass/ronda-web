@@ -176,6 +176,7 @@
   .lateTable tbody tr{cursor:pointer;}
   .lateTable tbody tr:hover{background:var(--surface-2);}
   .slaChip.big{font-size:13.5px;padding:5px 12px;}
+  .qrTag.op{background:var(--blue,#1737E3);}
   .qrTag{display:inline-block;background:var(--ink);color:#fff;font-size:10.5px;font-weight:700;letter-spacing:.4px;text-transform:uppercase;padding:2px 7px;border-radius:2px;margin-right:4px;}
   .slaChip.late{background:var(--alert-bg);color:var(--alert);border-color:var(--alert);}
   .card.slaLate{border:2px solid var(--alert);}
@@ -311,7 +312,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.2/firebase-app.js";
 import {
   getFirestore, collection, addDoc, updateDoc, doc, deleteDoc,
-  onSnapshot, query, orderBy, arrayUnion
+  onSnapshot, query, orderBy, arrayUnion, setDoc
 } from "https://www.gstatic.com/firebasejs/10.13.2/firebase-firestore.js";
 import {
   getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut
@@ -508,6 +509,9 @@ let state = {
   detailId:null,
   connError:false,
   view:"lista",
+  papel:null,
+  usuarios:[],
+  usuariosErro:"",
   dash:{ periodo:"30", predio:"todos", origem:"todos" },
   _dash:null,
   user:null,
@@ -584,7 +588,7 @@ const DUP_BLOCK_DIAS = 30;
 const SLA_DIAS = 3;
 const FINAL_RETENCAO_DIAS = 30;   // chamados finalizados no Hexagon podem ser excluídos depois disso
 function isAdminUser(){
-  return TEST_MODE || !!(state.user && ADMIN_UIDS.includes(state.user.uid));
+  return myPapel()==='administrador';
 }
 function fmtDur(ms){
   const totalMin = Math.max(0, Math.floor(ms/60000));
@@ -612,17 +616,22 @@ function capFirst(s){ return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
 function fmtDay(iso){
   try{ return new Date(iso).toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'numeric'}); }catch(e){ return iso; }
 }
-function canFinalize(t){
-  if(TEST_MODE) return true;
-  if(!state.user) return false;
-  return t.reporterUid === state.user.uid || ADMIN_UIDS.includes(state.user.uid);
+/* ---- Níveis de acesso: administrador | operacao | solicitante ---- */
+const PAPEIS = [["administrador","Administrador"],["operacao","Operação"],["solicitante","Solicitante"]];
+function papelLabel(p){ return (PAPEIS.find(x=>x[0]===p)||["","Solicitante"])[1]; }
+function myPapel(){
+  if(TEST_MODE) return 'administrador';
+  if(state.user && ADMIN_UIDS.includes(state.user.uid)) return 'administrador';
+  return state.papel==='operacao' ? 'operacao' : (state.papel==='administrador' ? 'administrador' : 'solicitante');
 }
+function isOperacao(){ const p = myPapel(); return p==='operacao' || p==='administrador'; }   // pode tratar chamados / ver dashboard
+function isSolicTicket(t){ return t.reporterPapel==='solicitante' || t.origem==='qrcode'; }
+function canFinalize(t){ return isOperacao(); }
 
 /* Só esses logins (identificados pelo UID, não pelo e-mail) podem excluir chamados já resolvidos (com OS) */
 const ADMIN_UIDS = ["WXj9ox8SdLZjurOf02OPnVQ8xFz1"];
 function canDeleteTicket(t){
-  if(TEST_MODE) return true;
-  return !!(state.user && ADMIN_UIDS.includes(state.user.uid) && t.status==='resolvido' && t.osNumero);
+  return isAdminUser() && (TEST_MODE || (t.status==='resolvido' && t.osNumero));
 }
 
 function categoriaKey(categoria, outroResumo){
@@ -696,7 +705,7 @@ function render(){
     bindLoginEvents();
     return;
   }
-  app.innerHTML = renderHeader() + renderViewTabs() + (state.view==='dash' ? renderDashboard() : (renderToolbar() + renderBanner() + renderBody() + renderFab()));
+  app.innerHTML = renderHeader() + renderViewTabs() + ((state.view==='dash' && isOperacao()) ? renderDashboard() : (state.view==='usuarios' && isAdminUser()) ? renderUsuarios() : (renderToolbar() + renderBanner() + renderBody() + renderFab()));
   if(state.showNewModal) app.insertAdjacentHTML('beforeend', renderNewModal());
   if(state.detailId) app.insertAdjacentHTML('beforeend', renderDetailModal());
   bindEvents();
@@ -793,9 +802,9 @@ function renderBanner(){
 }
 
 function renderToolbar(){
-  const colabAtivos = state.list.filter(t=>t.origem==='qrcode' && t.status!=='resolvido');
+  const colabAtivos = state.list.filter(t=>isSolicTicket(t) && t.status!=='resolvido');
   const colabLate = colabAtivos.filter(t=>slaInfo(t).level==='late').length;
-  const chips = [["ativos","Ativos"],["colab","Colaboradores" + (colabAtivos.length ? " ("+colabAtivos.length+")" : "")],["resolvidos","Resolvidos"],["todos","Todos"]];
+  const chips = [["ativos","Operação"],["colab","Solicitantes" + (colabAtivos.length ? " ("+colabAtivos.length+")" : "")],["resolvidos","Resolvidos"],["todos","Todos"]];
   return `
   <div class="toolbar">
     <div class="searchWrap">
@@ -812,8 +821,8 @@ function renderToolbar(){
 
 function visibleList(){
   let list = state.list.slice();
-  if(state.filter==="ativos") list = list.filter(t=>t.status!=='resolvido' && t.origem!=='qrcode');
-  if(state.filter==="colab") list = list.filter(t=>t.origem==='qrcode' && t.status!=='resolvido');
+  if(state.filter==="ativos") list = list.filter(t=>t.status!=='resolvido' && !isSolicTicket(t));
+  if(state.filter==="colab") list = list.filter(t=>isSolicTicket(t) && t.status!=='resolvido');
   if(state.filter==="resolvidos") list = list.filter(t=>t.status==='resolvido');
   const q = normalize(state.search);
   if(q){
@@ -882,7 +891,7 @@ function renderCard(t){
           <span class="loc">${escapeHtml(ticketLocLabel(t))}</span>
           <span class="badge ${t.status}">${STATUS_LABEL[t.status]}</span>
         </div>
-        <div class="cat">${t.origem==='qrcode' ? '<span class="qrTag">Colaborador</span> ' : ''}${escapeHtml(ticketBreadcrumb(t))} · ${escapeHtml(categoriaLabel(t))}</div>
+        <div class="cat">${isSolicTicket(t) ? '<span class="qrTag">Solicitante</span> ' : '<span class="qrTag op">Operação</span> '}${escapeHtml(ticketBreadcrumb(t))} · ${escapeHtml(categoriaLabel(t))}</div>
         <div class="desc">${escapeHtml(t.descricao)}</div>
         <div class="cardFoot">
           <span>${escapeHtml(t.reporter)}${t.reporterPilar ? ' · ' + escapeHtml(t.reporterPilar) : ''} · ${fmtDate(t.createdAt)}</span>
@@ -1082,7 +1091,7 @@ function renderDetailModal(){
           <div><div class="k">Status</div><div class="v"><span class="badge ${t.status}">${STATUS_LABEL[t.status]}</span></div></div>
           <div><div class="k">Relatado por</div><div class="v">${escapeHtml(t.reporter)}</div></div>
           <div><div class="k">Data</div><div class="v">${fmtDate(t.createdAt)}</div></div>
-          ${t.origem==='qrcode' ? `<div><div class="k">Origem</div><div class="v">Colaborador (QR code)</div></div><div><div class="k">Pilar</div><div class="v">${escapeHtml(t.reporterPilar||"—")}</div></div>` : ""}
+          <div><div class="k">Aberto por (nível)</div><div class="v">${isSolicTicket(t) ? 'Solicitante' : 'Operação'}</div></div>${t.reporterPilar ? `<div><div class="k">Pilar</div><div class="v">${escapeHtml(t.reporterPilar)}</div></div>` : ""}
           <div><div class="k">Prazo (SLA ${SLA_DIAS} dias)</div><div class="v"><span class="slaChip ${slaInfo(t).level}" style="margin-top:0;">${slaInfo(t).label}</span></div></div>
           ${t.patrimonio && t.status!=='resolvido' ? `<div><div class="k">Patrimônio</div><div class="v">${escapeHtml(t.patrimonio)}</div></div>` : ""}
         </div>
@@ -1116,11 +1125,11 @@ function renderDetailModal(){
           </div>
         </div>` : `
         <div class="actionRow">
-          ${t.status==='aberto' ? `<button class="btn" data-setstatus="andamento">Marcar em andamento</button><button class="btn" id="btnStartResolve">Marcar resolvido</button>` : ""}
-          ${t.status==='andamento' ? `<button class="btn" id="btnStartResolve">Marcar resolvido</button><button class="btn ghost" data-setstatus="aberto">Reabrir</button>` : ""}
+          ${isOperacao() && t.status==='aberto' ? `<button class="btn" data-setstatus="andamento">Marcar em andamento</button><button class="btn" id="btnStartResolve">Marcar resolvido</button>` : ""}
+          ${isOperacao() && t.status==='andamento' ? `<button class="btn" id="btnStartResolve">Marcar resolvido</button><button class="btn ghost" data-setstatus="aberto">Reabrir</button>` : ""}
           ${t.status==='resolvido' && t.osNumero && !t.finalizado && canFinalize(t) ? `<button class="btn primary" id="btnFinalizeTicket">${ICON.check} Finalizar — encerrado no Hexagon</button>` : ""}
-          ${t.status==='resolvido' && !t.finalizado ? `<button class="btn ghost" data-setstatus="aberto">Reabrir</button>` : ""}
-          ${t.status==='resolvido' && t.osNumero && !t.liberado ? `<button class="btn" id="btnLiberarChamado">${ICON.check} Problema tratado — liberar</button>` : ""}
+          ${isOperacao() && t.status==='resolvido' && !t.finalizado ? `<button class="btn ghost" data-setstatus="aberto">Reabrir</button>` : ""}
+          ${isOperacao() && t.status==='resolvido' && t.osNumero && !t.liberado ? `<button class="btn" id="btnLiberarChamado">${ICON.check} Problema tratado — liberar</button>` : ""}
           ${t.status!=='resolvido' && canEditTicket(t) ? `<button class="btn ghost" id="btnEditTicket">Editar chamado</button>` : ""}
           ${canDeleteTicket(t) ? `<button class="btn ghost" id="btnDeleteTicket" style="color:var(--alert);border-color:var(--alert);">${ICON.close} Excluir chamado</button>` : ""}
         </div>`}
@@ -1146,7 +1155,7 @@ function ticketFieldsText(t){
     "STATUS: " + STATUS_LABEL[t.status],
     "CONFIRMAÇÕES: " + ((t.confirmations||[]).length) + " pessoa(s) relataram o mesmo problema"
   ];
-  if(t.origem==='qrcode') lines.push("ORIGEM: Colaborador (QR code) — Pilar " + (t.reporterPilar||"—"));
+  if(isSolicTicket(t)) lines.push("ABERTO POR: Solicitante" + (t.reporterPilar ? " — Pilar " + t.reporterPilar : ""));
   if(t.patrimonio) lines.push("PATRIMÔNIO: " + t.patrimonio);
   if(t.status==='resolvido' && t.osNumero){
     lines.push("Nº DA OS: " + t.osNumero);
@@ -1176,7 +1185,7 @@ function exportAllCsv(listArg, prefix){
     "Relatado por","Criado em","Atualizado em",
     "Qtd Confirmacoes","Detalhe Confirmacoes",
     "No OS","OS aberta em","OS aberta por","Prazo da OS","Finalizado no Hexagon","Finalizado por","Finalizado em",
-    "Liberado","Liberado por","Liberado em","Origem","Pilar do solicitante"
+    "Liberado","Liberado por","Liberado em","Aberto por (nível)","Pilar do solicitante"
   ];
   const rows = (listArg || state.list).map(t => {
     const confDetalhe = (t.confirmations||[])
@@ -1190,7 +1199,7 @@ function exportAllCsv(listArg, prefix){
       t.osNumero||"", t.resolvidoEm?fmtDate(t.resolvidoEm):"", t.osAbertaPor||"", t.status==='resolvido'?slaInfo(t).label:"",
       t.finalizado?"Sim":"Não", t.finalizadoPor||"", t.finalizadoEm?fmtDate(t.finalizadoEm):"",
       t.liberado?"Sim":"Não", t.liberadoPor||"", t.liberadoEm?fmtDate(t.liberadoEm):"",
-      t.origem==='qrcode' ? "Colaborador (QR)" : "Equipe", t.reporterPilar||""
+      isSolicTicket(t) ? "Solicitante" : "Operação", t.reporterPilar||""
     ];
   });
   const csv = [header, ...rows].map(r => r.map(csvEscape).join(",")).join("\n");
@@ -1513,6 +1522,7 @@ async function submitNewTicket(){
         reporter: state.reporterName,
         reporterUid: (!TEST_MODE && state.user) ? state.user.uid : null,
         origem: 'equipe',
+        reporterPapel: myPapel(),
         createdAt: now,
         confirmations: [],
         osNumero: null,
@@ -1547,6 +1557,7 @@ async function submitNewTicket(){
 /* ---------------- EVENT BINDING ---------------- */
 function bindEvents(){
   const $ = sel => document.getElementById(sel);
+  bindUsuariosEvents();
 
   const searchInput = $('searchInput');
   if(searchInput){
@@ -1963,7 +1974,7 @@ function dBuildPptx(Pptx, D, info){
   barSlide('Chamados por prédio', D.byPredio, 'bar', '1737E3');
   barSlide('Chamados abertos por ' + (D.series.unit==='day'?'dia':(D.series.unit==='week'?'semana':'mês')), D.series.items, 'col', '1737E3');
   barSlide('Chamados por categoria', D.byCategoria, 'bar', '1737E3');
-  if(D.byPilar && D.byPilar.length) barSlide('Chamados de colaboradores por pilar', D.byPilar, 'bar', '1737E3');
+  if(D.byPilar && D.byPilar.length) barSlide('Chamados de solicitantes por pilar', D.byPilar, 'bar', '1737E3');
 
   // última) fora do prazo
   s = p.addSlide(); title(s, 'Chamados fora do prazo', filtros);
@@ -1980,7 +1991,7 @@ function dBuildPptx(Pptx, D, info){
 
 /* ---------------- DASHBOARD: tela e exportação ---------------- */
 const DASH_PERIODOS = [["7","Últimos 7 dias"],["30","Últimos 30 dias"],["90","Últimos 90 dias"],["365","Último ano"],["tudo","Todo o período"]];
-const DASH_ORIGENS = [["todos","Todas as origens"],["equipe","Equipe"],["qrcode","Colaboradores (QR code)"]];
+const DASH_ORIGENS = [["todos","Todas as origens"],["equipe","Operação"],["qrcode","Solicitantes"]];
 
 function dashLabels(){
   const d = state.dash;
@@ -1999,8 +2010,8 @@ function dashCompute(){
     const ms = new Date(t.createdAt).getTime();
     if(ms < lim) return false;
     if(d.predio!=='todos' && t.predioId!==d.predio) return false;
-    if(d.origem==='equipe' && t.origem==='qrcode') return false;
-    if(d.origem==='qrcode' && t.origem!=='qrcode') return false;
+    if(d.origem==='equipe' && isSolicTicket(t)) return false;
+    if(d.origem==='qrcode' && !isSolicTicket(t)) return false;
     return true;
   });
   const count = (arr, fn) => {
@@ -2027,7 +2038,7 @@ function dashCompute(){
     topReporters: count(list, t=>t.reporter || "—").slice(0,10),
     byPredio: count(list, t=>{ const p = getPredio(t.predioId); return p ? p.nome : "Sem prédio"; }),
     byCategoria: count(list, t=>categoriaLabel(t)).slice(0,10),
-    byPilar: count(list.filter(t=>t.origem==='qrcode'), t=>t.reporterPilar || "Sem pilar"),
+    byPilar: count(list.filter(t=>isSolicTicket(t)), t=>t.reporterPilar || "Sem pilar"),
     series: dBuckets(times, startMs, now),
     lateRows
   };
@@ -2050,7 +2061,8 @@ function dashCharts(D){
 function renderViewTabs(){
   return `<div class="viewTabs">
     <button class="vtab ${state.view==='lista'?'active':''}" data-view="lista">Chamados</button>
-    <button class="vtab ${state.view==='dash'?'active':''}" data-view="dash">Dashboard</button>
+    ${isOperacao() ? `<button class="vtab ${state.view==='dash'?'active':''}" data-view="dash">Dashboard</button>` : ""}
+    ${isAdminUser() ? `<button class="vtab ${state.view==='usuarios'?'active':''}" data-view="usuarios">Usuários</button>` : ""}
   </div>`;
 }
 
@@ -2167,6 +2179,65 @@ function nameFromEmail(email){
   return parts.map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
 
+/* ---------------- USUÁRIOS (só administrador) ---------------- */
+function renderUsuarios(){
+  const rows = state.usuarios.slice().sort((a,b)=>a.email.localeCompare(b.email));
+  return `
+  <div class="dashWrap" style="padding:0 16px 40px;max-width:760px;margin:0 auto;">
+    <h2 style="margin:18px 0 6px;">Usuários e níveis de acesso</h2>
+    <p style="font-size:13.5px;color:var(--ink-soft);margin:0 0 14px;">Crie o login em <b>Firebase › Authentication › Usuários</b> e depois cadastre aqui o e-mail e o nível. Quem não estiver na lista entra como <b>Solicitante</b>.</p>
+    <div class="field"><label for="uEmail">E-mail do usuário</label><input type="text" id="uEmail" placeholder="nome.sobrenome@empresa.com.br"></div>
+    <div class="field"><label for="uPapel">Nível</label>
+      <select id="uPapel">${PAPEIS.map(([v,l])=>`<option value="${v}"${v==='solicitante'?' selected':''}>${l}</option>`).join("")}</select></div>
+    <button class="btn primary" id="btnSaveUser">Salvar usuário</button>
+    ${state.usuariosErro ? `<p style="color:var(--alert);font-size:13px;">${escapeHtml(state.usuariosErro)}</p>` : ""}
+    <div style="margin-top:22px;">
+      ${rows.length ? rows.map(u=>`
+        <div class="card" style="padding:12px 14px;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+          <div><b>${escapeHtml(u.email)}</b><div style="font-size:12.5px;color:var(--ink-soft);">${escapeHtml(nameFromEmail(u.email))}</div></div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <select data-urole="${escapeHtml(u.email)}">${PAPEIS.map(([v,l])=>`<option value="${v}"${u.papel===v?' selected':''}>${l}</option>`).join("")}</select>
+            <button class="btn ghost small" data-udel="${escapeHtml(u.email)}">Remover</button>
+          </div>
+        </div>`).join("") : `<p style="color:var(--ink-soft);">Nenhum usuário cadastrado ainda.</p>`}
+    </div>
+  </div>`;
+}
+async function saveUserRole(email, papel){
+  email = (email||"").trim().toLowerCase();
+  if(!/^\S+@\S+\.\S+$/.test(email)){ toast("Digite um e-mail válido."); return; }
+  try{
+    await withTimeout(setDoc(doc(db,"usuarios",email), { email, papel, atualizadoEm:new Date().toISOString() }), 15000);
+    state.usuariosErro=""; toast("Usuário salvo.");
+  }catch(e){ console.error(e); state.usuariosErro="Não foi possível salvar. Confira as regras do Firestore."; render(); }
+}
+function bindUsuariosEvents(){
+  const b = document.getElementById('btnSaveUser');
+  if(b) b.onclick = () => { saveUserRole(document.getElementById('uEmail').value, document.getElementById('uPapel').value); };
+  document.querySelectorAll('[data-urole]').forEach(el=>{ el.onchange = () => saveUserRole(el.getAttribute('data-urole'), el.value); });
+  document.querySelectorAll('[data-udel]').forEach(el=>{ el.onclick = async () => {
+    const em = el.getAttribute('data-udel');
+    if(!confirm("Remover "+em+" da lista? Ele passa a ser Solicitante.")) return;
+    try{ await deleteDoc(doc(db,"usuarios",em)); toast("Removido."); }catch(e){ console.error(e); toast("Não foi possível remover."); }
+  }; });
+}
+let unsubRole=null, unsubUsers=null;
+function startRoleSync(user){
+  if(unsubRole) unsubRole(); if(unsubUsers) unsubUsers();
+  const email = (user.email||"").toLowerCase();
+  unsubRole = onSnapshot(doc(db,"usuarios",email), snap=>{
+    state.papel = snap.exists() ? snap.data().papel : null;
+    if(!isOperacao() && state.view!=='lista') state.view='lista';
+    render();
+  }, err=>{ console.error(err); state.papel=null; render(); });
+  if(ADMIN_UIDS.includes(user.uid)){
+    unsubUsers = onSnapshot(collection(db,"usuarios"), snap=>{
+      state.usuarios = snap.docs.map(d=>({email:d.id, ...d.data()}));
+      if(state.view==='usuarios') render();
+    }, err=>console.error(err));
+  }
+}
+
 /* ---------------- INIT ---------------- */
 function init(){
   if(TEST_MODE){
@@ -2181,6 +2252,7 @@ function init(){
     state.loggingIn = false;
     if(user){
       state.reporterName = nameFromEmail(user.email);
+      startRoleSync(user);
       render();
       startRealtimeSync();
     }else{
